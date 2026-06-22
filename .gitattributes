@@ -1,0 +1,4 @@
+# Normalize line endings to LF so the WSL/bash scripts never get CRLF (\r) issues.
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
