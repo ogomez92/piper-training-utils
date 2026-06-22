@@ -6,12 +6,13 @@ Goal: a true **high** (HiFi-GAN V1, 22050 Hz) Spanish (Spain) Piper voice
 Set `CKPT=""` in `scripts/train.sh` to train high from scratch instead.
 
 ```
-piper/                         (this folder = /mnt/c/Users/Nitropc/Downloads/piper in WSL)
+piper/                          (this folder = /mnt/c/Users/Nitropc/Downloads/piper in WSL)
+├── record_dataset.py ← RECOMMENDED: wxPython app, record clips straight to dataset/ (run on Windows)
 ├── dataset/
-│   ├── raw/        ← drop your original recordings here (any format)
-│   ├── wav/        ← converted clips: mono 22050 Hz 16-bit (scripts/convert_audio.sh)
+│   ├── raw/        ← only for Path B: drop pre-existing recordings here
+│   ├── wav/        ← clips: mono 22050 Hz 16-bit (the app writes here directly)
 │   └── metadata.csv ← "filename.wav|transcript"  (pipe-delimited, no header)
-├── base_checkpoint/ ← the medium base .ckpt to fine-tune from
+├── base_checkpoint/ ← the high base .ckpt to fine-tune from
 ├── cache/          ← spectrogram cache (auto)
 ├── output/         ← checkpoints, logs, es_ES-oriol-high.json (auto)
 ├── onnx/           ← final es_ES-oriol-high.onnx + .onnx.json
@@ -96,34 +97,57 @@ high model — bigger net, more VRAM — not just a name.
 
 ---
 
-## Step 3 — Build your dataset (you're starting from scratch)
+## Step 3 — Build your dataset
 
-**3a. Source audio.** Record (or collect rights-cleared) speech of a single speaker
-("Oriol"), one consistent voice, quiet room, consistent mic/level. Aim for:
-- For fine-tuning: **~30–60+ min** of clean speech is already useful; 1–3 h is better.
-- Many short, single-sentence clips (~2–12 s each) beat a few long files.
-Put the originals in `dataset/raw/`.
+### How much audio do I need?
+Single speaker ("Oriol"), **22050 Hz mono**, clean and consistent. Because we're
+**fine-tuning** a pretrained high model (not training from scratch), you need far less:
 
-**3b. Split long recordings** (skip if already clipped). Long files should be cut into
-single-utterance clips. Easy options: Audacity (Analyze → Label Sounds → Export),
-or `ffmpeg` silence-split, or auto-segmentation tools. Name them e.g. `oriol_0001.*`.
+| Goal | Speech (clean) | ≈ clips @ ~6 s | Notes |
+|---|---|---|---|
+| Bare-minimum test | ~15–20 min | ~150–200 | recognizable, rough |
+| **Good fine-tune (target)** | **~45–90 min** | **~450–900** | the sweet spot |
+| Very good | 2–3 h | ~1500+ | diminishing returns past this |
+| From scratch (`CKPT=""`) | **5–10+ h** | many thousands | only if you skip fine-tuning |
 
-**3c. Convert to Piper format** (mono / 22050 Hz / 16-bit):
-```sh
-bash /mnt/c/Users/Nitropc/Downloads/piper/scripts/convert_audio.sh
-# reads dataset/raw/* -> writes dataset/wav/*.wav
+Quality > quantity: many short single-sentence clips (~2–12 s), consistent mic/room/level,
+no background noise/music, accurate transcripts, varied sentences for good phoneme coverage.
+
+**Punctuation & intonation (matters!).** Piper phonemizes with espeak-ng, which reads
+punctuation to shape prosody — so write transcripts as normal text *that matches how you
+spoke them*:
+- Keep periods, commas (pauses), and **Spanish `¿…?` and `¡…!`** pairs. The opening
+  `¿`/`¡` let espeak apply question/exclamation intonation across the whole phrase.
+- **Do** include a mix of statements, questions, and exclamations, read with the matching
+  intonation — that's how the voice learns expressive range (extra useful here since the
+  base is English).
+- The golden rule: text ↔ delivery must agree. Don't write `?` but read it flat, or read
+  excitedly but write a period — mismatches confuse training.
+- Write numbers/abbreviations as words (`veintitrés`, not `23`) unless you've confirmed
+  espeak expands them the way you said them.
+
+### Path A (recommended) — record directly with the app
+Run the recorder **on Windows** (not WSL — it needs your mic). It writes Piper-ready
+22050 Hz/mono/16-bit WAVs into `dataset/wav/` and appends to `dataset/metadata.csv`
+automatically — no convert/transcribe step.
+```powershell
+pip install wxPython sounddevice numpy
+python record_dataset.py
 ```
+Per clip: type the sentence → **Record** → read it → **Stop** → **Preview** → **Save**
+(asks a filename). Save is disabled until you have both a recording and transcript text.
+First, empty the 3 placeholder rows in `dataset/metadata.csv`.
 
-**3d. Transcribe → `dataset/metadata.csv`.** Format is `filename.wav|exact text`,
-one line per clip, **no header**, pipe-delimited. Either type them by hand, or
-auto-transcribe then PROOFREAD:
+### Path B (alternative) — you already have recordings
+Drop source audio in `dataset/raw/`, then, in WSL:
 ```sh
+# split long files into single utterances first (Audacity / ffmpeg silence-split), then:
+bash   scripts/convert_audio.sh        # -> dataset/wav/*.wav (mono 22050 16-bit)
 pip install faster-whisper
-python3 /mnt/c/Users/Nitropc/Downloads/piper/scripts/transcribe_whisper.py
+python3 scripts/transcribe_whisper.py  # auto-transcribe -> metadata.csv, then PROOFREAD
 ```
-Quality depends heavily on transcripts matching the audio (spell out numbers/abbrevs,
-keep real punctuation). A starter `metadata.csv` with 3 example rows is already there —
-replace it.
+`metadata.csv` format is `filename.wav|exact text`, one line per clip, no header,
+pipe-delimited. Transcripts must match the audio (spell out numbers/abbreviations).
 
 ---
 
