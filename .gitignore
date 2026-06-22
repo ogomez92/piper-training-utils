@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Recorded audio dataset (kept locally, not in git)
+dataset/wav/
+dataset/raw/
+
+# Large model artifacts / training outputs
+base_checkpoint/
+cache/
+output/
+onnx/
+*.ckpt
+*.onnx
+*.onnx.json
+
+# Scratch
+test.wav
