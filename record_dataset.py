@@ -19,6 +19,7 @@ Run:
     python record_dataset.py
 """
 
+import json
 import re
 import sys
 import wave
@@ -47,9 +48,29 @@ CHANNELS = 1
 DTYPE = "int16"
 FILENAME_PREFIX = "oriol"
 
+# Drop the tail of each take so the Stop click/keystroke doesn't leak in.
+TRIM_TAIL_SECONDS = 0.10
+
 PROJECT = Path(__file__).resolve().parent
 WAV_DIR = PROJECT / "dataset" / "wav"
 CSV_PATH = PROJECT / "dataset" / "metadata.csv"
+SETTINGS_PATH = PROJECT / "recorder_settings.json"
+
+
+def load_settings() -> dict:
+    try:
+        return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_settings(settings: dict) -> None:
+    try:
+        SETTINGS_PATH.write_text(
+            json.dumps(settings, indent=2), encoding="utf-8"
+        )
+    except Exception as exc:  # pragma: no cover - best-effort persistence
+        print(f"Could not save settings: {exc}", file=sys.stderr)
 
 
 def sanitize_text(text: str) -> str:
@@ -71,6 +92,36 @@ def next_filename() -> str:
     return f"{FILENAME_PREFIX}_{highest + 1:04d}"
 
 
+def input_devices():
+    """Return ``[(device_index, label), ...]`` for every capture device.
+
+    The host API name is folded into the label because Windows lists the same
+    physical mic several times (MME, WASAPI, DirectSound).
+    """
+    devices = []
+    try:
+        hostapis = sd.query_apis()
+        for idx, dev in enumerate(sd.query_devices()):
+            if dev.get("max_input_channels", 0) > 0:
+                api = hostapis[dev["hostapi"]]["name"]
+                devices.append((idx, f"{dev['name']}  [{api}]"))
+    except Exception as exc:  # pragma: no cover - device query guard
+        print(f"Could not query audio devices: {exc}", file=sys.stderr)
+    return devices
+
+
+def default_input_index():
+    """Index of the system default input device, or ``None``."""
+    try:
+        dev = sd.default.device
+        idx = dev[0] if isinstance(dev, (list, tuple)) else dev
+        if idx is not None and idx >= 0:
+            return idx
+    except Exception:  # pragma: no cover - default lookup guard
+        pass
+    return None
+
+
 class RecorderFrame(wx.Frame):
     def __init__(self):
         super().__init__(
@@ -82,6 +133,7 @@ class RecorderFrame(wx.Frame):
         self._recording = False
         self._audio = None         # finished take (np.ndarray) ready to save
         self._stream = None
+        self._settings = load_settings()
 
         panel = wx.Panel(self)
         v = wx.BoxSizer(wx.VERTICAL)
@@ -96,7 +148,23 @@ class RecorderFrame(wx.Frame):
         instr.Wrap(520)
         v.Add(instr, 0, wx.ALL, 10)
 
-        v.Add(wx.StaticText(panel, label="Transcript:"), 0, wx.LEFT | wx.RIGHT, 10)
+        # --- microphone selection ---
+        mic_row = wx.BoxSizer(wx.HORIZONTAL)
+        mic_row.Add(
+            wx.StaticText(panel, label="Microphone:"),
+            0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8,
+        )
+        self.mic_choice = wx.Choice(panel)
+        mic_row.Add(self.mic_choice, 1, wx.ALIGN_CENTER_VERTICAL)
+        self.btn_refresh_mics = wx.Button(panel, label="Rescan")
+        self.btn_refresh_mics.SetToolTip("Rescan audio devices")
+        mic_row.Add(self.btn_refresh_mics, 0, wx.ALIGN_CENTER_VERTICAL | wx.LEFT, 6)
+        v.Add(mic_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self._device_ids = []
+        self._populate_mics()
+
+        v.Add(wx.StaticText(panel, label="Transcript  (Alt+T):"),
+              0, wx.LEFT | wx.RIGHT, 10)
         self.txt = wx.TextCtrl(panel, style=wx.TE_MULTILINE, size=(-1, 100))
         v.Add(self.txt, 0, wx.EXPAND | wx.ALL, 10)
 
@@ -107,9 +175,9 @@ class RecorderFrame(wx.Frame):
         v.Add(self.status, 0, wx.ALL, 10)
 
         h = wx.BoxSizer(wx.HORIZONTAL)
-        self.btn_rec = wx.Button(panel, label="●  Record")
-        self.btn_preview = wx.Button(panel, label="▶  Preview")
-        self.btn_save = wx.Button(panel, label="Save")
+        self.btn_rec = wx.Button(panel, label="Record  (Alt+R)")
+        self.btn_preview = wx.Button(panel, label="Preview  (Alt+V)")
+        self.btn_save = wx.Button(panel, label="Save  (Alt+S)")
         self.btn_preview.Disable()
         self.btn_save.Disable()
         for b in (self.btn_rec, self.btn_preview, self.btn_save):
@@ -125,8 +193,27 @@ class RecorderFrame(wx.Frame):
         self.btn_preview.Bind(wx.EVT_BUTTON, self.on_preview)
         self.btn_save.Bind(wx.EVT_BUTTON, self.on_save)
         self.btn_check.Bind(wx.EVT_BUTTON, self.on_check_dataset)
+        self.btn_refresh_mics.Bind(wx.EVT_BUTTON, lambda _e: self._populate_mics())
+        self.mic_choice.Bind(wx.EVT_CHOICE, self.on_mic_change)
         self.txt.Bind(wx.EVT_TEXT, self.on_text_change)
         self.Bind(wx.EVT_CLOSE, self.on_close)
+
+        # ---- keyboard shortcuts: Alt+T transcript, Alt+R record/stop,
+        #      Alt+V preview, Alt+S save ----
+        id_focus = wx.NewIdRef()
+        id_rec = wx.NewIdRef()
+        id_preview = wx.NewIdRef()
+        id_save = wx.NewIdRef()
+        self.Bind(wx.EVT_MENU, lambda _e: self.txt.SetFocus(), id=id_focus)
+        self.Bind(wx.EVT_MENU, self.on_record, id=id_rec)
+        self.Bind(wx.EVT_MENU, self.on_preview_shortcut, id=id_preview)
+        self.Bind(wx.EVT_MENU, self.on_save_shortcut, id=id_save)
+        self.SetAcceleratorTable(wx.AcceleratorTable([
+            wx.AcceleratorEntry(wx.ACCEL_ALT, ord("T"), id_focus),
+            wx.AcceleratorEntry(wx.ACCEL_ALT, ord("R"), id_rec),
+            wx.AcceleratorEntry(wx.ACCEL_ALT, ord("V"), id_preview),
+            wx.AcceleratorEntry(wx.ACCEL_ALT, ord("S"), id_save),
+        ]))
 
         self.timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.on_timer, self.timer)
@@ -134,6 +221,54 @@ class RecorderFrame(wx.Frame):
         self.CreateStatusBar()
         self._update_count()
         self.Centre()
+
+    # ---- microphone selection ----
+    def _populate_mics(self):
+        """(Re)fill the device dropdown.
+
+        Selection priority: keep the current pick, else the one saved from a
+        previous session (matched by label), else the system default.
+        """
+        prev = self._selected_device()
+        self._device_ids = input_devices()
+        labels = [label for _idx, label in self._device_ids]
+        self.mic_choice.Set(labels)
+        if not self._device_ids:
+            self.mic_choice.Disable()
+            return
+        self.mic_choice.Enable()
+
+        pos = None
+        if prev is not None:
+            pos = next(
+                (i for i, (idx, _) in enumerate(self._device_ids) if idx == prev),
+                None,
+            )
+        if pos is None:
+            saved = self._settings.get("mic_label")
+            if saved in labels:
+                pos = labels.index(saved)
+        if pos is None:
+            target = default_input_index()
+            pos = next(
+                (i for i, (idx, _) in enumerate(self._device_ids) if idx == target),
+                0,
+            )
+        self.mic_choice.SetSelection(pos)
+
+    def _selected_device(self):
+        """Device index chosen in the dropdown, or ``None`` for system default."""
+        sel = self.mic_choice.GetSelection()
+        if sel == wx.NOT_FOUND or sel >= len(self._device_ids):
+            return None
+        return self._device_ids[sel][0]
+
+    def on_mic_change(self, _evt):
+        """Persist the chosen mic (by label) so it sticks across sessions."""
+        sel = self.mic_choice.GetSelection()
+        if sel != wx.NOT_FOUND and sel < len(self._device_ids):
+            self._settings["mic_label"] = self._device_ids[sel][1]
+            save_settings(self._settings)
 
     # ---- recording ----
     def _callback(self, indata, frames, time_info, status):
@@ -150,6 +285,7 @@ class RecorderFrame(wx.Frame):
                     samplerate=SAMPLE_RATE,
                     channels=CHANNELS,
                     dtype=DTYPE,
+                    device=self._selected_device(),
                     callback=self._callback,
                 )
                 self._stream.start()
@@ -161,9 +297,11 @@ class RecorderFrame(wx.Frame):
                 )
                 return
             self._recording = True
-            self.btn_rec.SetLabel("■  Stop")
+            self.btn_rec.SetLabel("Stop  (Alt+R)")
             self.btn_preview.Disable()
             self.btn_save.Disable()
+            self.mic_choice.Disable()
+            self.btn_refresh_mics.Disable()
             self.status.SetLabel("● Recording… 0.0s")
             self.timer.Start(100)
         else:
@@ -175,15 +313,23 @@ class RecorderFrame(wx.Frame):
             finally:
                 self._stream = None
             if self._frames:
-                self._audio = np.concatenate(self._frames, axis=0)
+                audio = np.concatenate(self._frames, axis=0)
+                trim = int(TRIM_TAIL_SECONDS * SAMPLE_RATE)
+                # Only trim if something meaningful survives, else keep it all.
+                if len(audio) > trim:
+                    audio = audio[:-trim]
+                self._audio = audio
                 secs = len(self._audio) / SAMPLE_RATE
                 self.status.SetLabel(
-                    f"Recorded {secs:.1f}s — Preview to check, then Save."
+                    f"Recorded {secs:.1f}s (trimmed last "
+                    f"{TRIM_TAIL_SECONDS:.2f}s) — Preview to check, then Save."
                 )
                 self.btn_preview.Enable()
             else:
                 self.status.SetLabel("Nothing recorded.")
-            self.btn_rec.SetLabel("●  Record")
+            self.btn_rec.SetLabel("Record  (Alt+R)")
+            self.mic_choice.Enable(bool(self._device_ids))
+            self.btn_refresh_mics.Enable()
             self._refresh_save_state()
 
     def on_timer(self, _evt):
@@ -210,6 +356,16 @@ class RecorderFrame(wx.Frame):
         has_text = bool(sanitize_text(self.txt.GetValue()))
         self.btn_save.Enable(has_audio and has_text)
 
+    def on_preview_shortcut(self, evt):
+        """Alt+V: only act when Preview is actually available."""
+        if self.btn_preview.IsEnabled():
+            self.on_preview(evt)
+
+    def on_save_shortcut(self, evt):
+        """Alt+S: only act when Save is actually available."""
+        if self.btn_save.IsEnabled():
+            self.on_save(evt)
+
     # ---- save ----
     def on_save(self, _evt):
         if self._audio is None:
@@ -222,29 +378,9 @@ class RecorderFrame(wx.Frame):
                           wx.OK | wx.ICON_WARNING)
             return
 
-        dlg = wx.TextEntryDialog(
-            self, "Filename (without .wav):", "Save clip", next_filename()
-        )
-        if dlg.ShowModal() != wx.ID_OK:
-            dlg.Destroy()
-            return
-        name = dlg.GetValue().strip()
-        dlg.Destroy()
-        if not name:
-            return
-        if name.lower().endswith(".wav"):
-            name = name[:-4]
-        name = re.sub(r"[^A-Za-z0-9._-]", "_", name)
-        wav_name = f"{name}.wav"
+        # Auto-name from the highest existing WAV — no prompt, one-click save.
+        wav_name = f"{next_filename()}.wav"
         wav_path = WAV_DIR / wav_name
-
-        if wav_path.exists():
-            if wx.MessageBox(
-                f"{wav_name} already exists. Overwrite?",
-                "Confirm overwrite",
-                wx.YES_NO | wx.ICON_QUESTION,
-            ) != wx.YES:
-                return
 
         WAV_DIR.mkdir(parents=True, exist_ok=True)
         with wave.open(str(wav_path), "wb") as wf:

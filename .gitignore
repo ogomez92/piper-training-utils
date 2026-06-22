@@ -4,9 +4,11 @@ __pycache__/
 .venv/
 venv/
 
-# Recorded audio dataset (kept locally, not in git)
-dataset/wav/
-dataset/raw/
+# Recorded audio dataset (kept entirely local, not in git)
+dataset/
+
+# Recorder app settings (machine-specific)
+recorder_settings.json
 
 # Large model artifacts / training outputs
 base_checkpoint/
